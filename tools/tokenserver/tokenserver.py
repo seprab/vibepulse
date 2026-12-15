@@ -71,6 +71,8 @@ except ImportError:  # macOS/Linux
 if __package__:
     from .discovery import DiscoveryAdvertiser
     from .agent_status import AgentStatusService
+    from .claude_accounts import (
+        ClaudeAccountsService, parse_account_spec, validate_accounts)
     from .codex_command import resolve_codex_executable
     from .codex_interactions import (
         codex_permission_response,
@@ -100,6 +102,8 @@ if __package__:
 else:  # run directly: python3 tools/tokenserver/tokenserver.py
     from discovery import DiscoveryAdvertiser
     from agent_status import AgentStatusService
+    from claude_accounts import (
+        ClaudeAccountsService, parse_account_spec, validate_accounts)
     from codex_command import resolve_codex_executable
     from codex_interactions import (
         codex_permission_response,
@@ -180,6 +184,12 @@ _claude_statusline_lock = threading.Lock()
 # Tests point this at a file that does not exist so a bridge installed on
 # the developer's own machine never leaks into snapshot assertions.
 _claude_statusline_path_override = None
+# The sample entry /api/tokens reads: ``single`` (the operator asserted one
+# account), or -- with --claude-account declarations -- the first declared
+# account's config-directory entry, so a second account's status line can
+# never be arbitrated into the first one's rings.
+_claude_statusline_account_key = statusline_bridge.ACCOUNT_KEY
+_claude_statusline_account_label = "assumed-single"
 
 
 def _state_dir():
@@ -302,7 +312,8 @@ def _read_claude_statusline(path=None, now_ts=None):
             status = "not_installed"
         summary = None
         if status == "ok":
-            summary = statusline_bridge.summarize_sample(document, current_ts)
+            summary = statusline_bridge.summarize_sample(
+                document, current_ts, _claude_statusline_account_key)
             status = summary["status"]
         view = {"status": status,
                 "ageS": summary["ageS"] if summary else None,
@@ -2881,6 +2892,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     projects_dir = None  # set in main
     agent_status = None  # background service, set in main
+    claude_accounts = None  # ClaudeAccountsService with --claude-account
     max_tracker_store = None  # set in main
     github_monitor = None  # optional public repo monitor, set in main
     grok_monitor = None  # optional local Grok source, default off
@@ -3564,12 +3576,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/api/tokens", "/api/agent-status",
-                         "/api/max-tracker", "/api/github", "/api/lovable"):
+                         "/api/max-tracker", "/api/github", "/api/lovable",
+                         "/api/claude-accounts"):
             self._record_panel_poll()
         if self.path == "/api/tokens":
             self._reply(self._tokens_payload)
         elif self.path == "/api/agent-status":
             self._reply(self._agent_status_payload)
+        elif self.path == "/api/claude-accounts":
+            self._reply(self._claude_accounts_payload)
         elif self.path == "/api/max-tracker":
             self._reply(self._max_tracker_payload)
         elif self.path == "/api/github":
@@ -3587,6 +3602,13 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "not found"})
 
+    def _claude_accounts_payload(self):
+        """Per-account quota and agent activity. Without --claude-account
+        declarations the list is empty: no account is ever guessed."""
+        if self.claude_accounts is None:
+            return {"v": 1, "accounts": []}
+        return self.claude_accounts.snapshot()
+
     def _root_payload(self):
         # ONE read of failing_since -- the ok flag and the duration must
         # come from the same instant. Two reads let a recovery in between
@@ -3596,7 +3618,8 @@ class Handler(BaseHTTPRequestHandler):
         failing_since = _compute_failing_since
         save_failing_since = _max_tracker_save_failing_since
         endpoints = ["/api/tokens", "/api/agent-status",
-                     "/api/max-tracker", "/api/github", "/api/lovable", "/api/grok"]
+                     "/api/max-tracker", "/api/github", "/api/lovable", "/api/grok",
+                     "/api/claude-accounts"]
         return {"service": "torget-tokenserver",
                 "rev": _SERVER_REV,
                 "srcFingerprint": _SERVER_SRC,
@@ -3616,7 +3639,11 @@ class Handler(BaseHTTPRequestHandler):
                 "claudeLocalUsage": _claude_plan_usage_status,
                 "claudeStatusline": {**_claude_statusline_view,
                                      "bridged": _claude_statusline_bridged,
-                                     "account": "assumed-single"},
+                                     "account":
+                                         _claude_statusline_account_label},
+                "claudeAccounts": (self.claude_accounts.summary()
+                                   if self.claude_accounts is not None
+                                   else {"accounts": [], "sample": "off"}),
                 "quotaRegressions": _quota_regressions_view(),
                 # GET / is never parsed by the screen -- fields can be
                 # added without contract risk.
@@ -3687,6 +3714,13 @@ def _codex_interval(value):
     return seconds
 
 
+def _claude_account(value):
+    try:
+        return parse_account_spec(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 class _TokenserverParser(argparse.ArgumentParser):
     def parse_known_args(self, args=None, namespace=None):
         parsed, remaining = super().parse_known_args(args, namespace)
@@ -3711,6 +3745,12 @@ def _build_arg_parser():
     ap.add_argument("--codex-limits-interval", type=_codex_interval, default=180,
                     help="Codex quota polling interval in seconds (120–300)")
     ap.add_argument("--dir", default=os.path.expanduser("~/.claude/projects"))
+    ap.add_argument(
+        "--claude-account", type=_claude_account, action="append",
+        default=[], metavar="ID:LABEL:CONFIG_DIR",
+        help="declare a Claude account by its Claude Code config directory "
+             "(repeat, in display order; the first one feeds /api/tokens' "
+             "statusLine source); served at /api/claude-accounts")
     ap.add_argument(
         "--claude-plan", choices=["pro", "max5x", "max20x"], default=None,
         help="the Claude plan for Max Tracker's badge (optional, "
@@ -4146,9 +4186,60 @@ def _read_github_token():
     return None
 
 
+def _start_claude_accounts(accounts, status_service):
+    """Wire --claude-account declarations: one Claude-only transcript
+    watcher per config directory (the main watcher is reused for the one
+    whose projects directory it already tails) and the cached quota view.
+    Returns the background services so main can stop them."""
+    global _claude_statusline_account_key, _claude_statusline_account_label
+    if not accounts:
+        Handler.claude_accounts = None
+        return []
+    accounts = validate_accounts(accounts)
+    _claude_statusline_account_key = accounts[0].sample_key
+    _claude_statusline_account_label = f"declared:{accounts[0].id}"
+
+    def _resolved(path):
+        try:
+            return Path(path).expanduser().resolve()
+        except OSError:
+            return Path(path)
+
+    main_projects = _resolved(Handler.projects_dir)
+    sources = {}
+    extra = []
+    for account in accounts:
+        if _resolved(account.projects_dir) == main_projects:
+            service = status_service
+        else:
+            service = AgentStatusService(projects_dir=account.projects_dir,
+                                         codex_sessions=None)
+            service.poll_once()
+            service.start()
+            extra.append(service)
+        sources[account.id] = (
+            lambda service=service: service.snapshot()["agents"]["claude"])
+    view = ClaudeAccountsService(
+        accounts, sample_path=_claude_statusline_path(),
+        state_dir=_state_dir(), agent_sources=sources)
+    view.refresh()
+    view.start()
+    extra.append(view)
+    Handler.claude_accounts = view
+    log.info("Claude accounts: %s (statusLine entry per config directory; "
+             "/api/tokens follows %s)",
+             ", ".join(f"{account.id}={account.label}"
+                       for account in accounts), accounts[0].id)
+    return extra
+
+
 def main():
     ap = _build_arg_parser()
     args = ap.parse_args()
+    try:
+        validate_accounts(args.claude_account)
+    except ValueError as exc:
+        ap.error(f"--claude-account: {exc}")
     global _claude_oauth_probe_enabled, CODEX_LIMITS_EVERY_S
     _claude_oauth_probe_enabled = args.claude_oauth_probe
     CODEX_LIMITS_EVERY_S = args.codex_limits_interval
@@ -4307,6 +4398,8 @@ def main():
     status_service.poll_once()
     status_service.start()
     Handler.agent_status = status_service
+    account_status_services = _start_claude_accounts(
+        args.claude_account, status_service)
 
     max_tracker_store = MaxTrackerStore(
         _state_dir() / "max-tracker.json",
@@ -4446,6 +4539,8 @@ def main():
             log.exception("max-tracker: final flush failed — today's peaks "
                           "may be missing after a restart")
         status_service.stop()
+        for service in account_status_services:
+            service.stop()
         if srv is not None:
             srv.server_close()
 

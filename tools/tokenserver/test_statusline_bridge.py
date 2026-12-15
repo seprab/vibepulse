@@ -517,7 +517,12 @@ class MainTests(unittest.TestCase):
         options = bridge.parse_argv(["--chained", "my-status", "--state-dir",
                                      "/s", "--junk", "1"])
         self.assertEqual(options, {"directory": Path("/s"),
-                                   "chained": "my-status"})
+                                   "chained": "my-status",
+                                   "config_dir": None, "account": None})
+        options = bridge.parse_argv(["--config-dir", "/c", "--account",
+                                     "org"])
+        self.assertEqual(options["config_dir"], Path("/c"))
+        self.assertEqual(options["account"], "org")
         self.assertIsNone(bridge.parse_argv(["--chained", ""])["chained"])
         self.assertIsNone(bridge.parse_argv(["--chained", "a\nb"])["chained"])
 
@@ -595,6 +600,104 @@ class MainTests(unittest.TestCase):
                            now=NOW, directory=self.dir)
         self.assertEqual(code, 0)
         self.assertFalse((self.dir / bridge.SAMPLE_NAME).exists())
+
+
+class AccountKeyTests(unittest.TestCase):
+    """Two-account hosts: each reading is also kept under its config
+    directory's ``dir:`` entry, and only when the payload's transcript
+    agrees with that directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.dir = root / "state"
+        self.org = root / "org"
+        self.personal = root / "personal"
+
+    def transcript(self, config_dir):
+        return str(config_dir / "projects" / "-repo" / "s.jsonl")
+
+    def read(self):
+        return json.loads((self.dir / bridge.SAMPLE_NAME).read_text())
+
+    def test_unscoped_writes_single_and_the_directory_entry(self):
+        raw = payload(transcript_path=self.transcript(self.org))
+        self.assertEqual(bridge.record_sample(
+            raw, now=NOW, directory=self.dir, config_dir=self.org), "written")
+        accounts = self.read()["accounts"]
+        self.assertEqual(set(accounts), {
+            "single", bridge.dir_account_key(self.org)})
+        self.assertEqual(
+            accounts[bridge.dir_account_key(self.org)]["five_hour"]["pct"],
+            42.0)
+
+    def test_scoped_never_writes_single(self):
+        raw = payload(transcript_path=self.transcript(self.org))
+        bridge.record_sample(raw, now=NOW, directory=self.dir,
+                             config_dir=self.org, scoped=True)
+        self.assertEqual(set(self.read()["accounts"]),
+                         {bridge.dir_account_key(self.org)})
+
+    def test_two_accounts_keep_separate_windows(self):
+        org = payload(transcript_path=self.transcript(self.org))
+        personal = payload(
+            transcript_path=self.transcript(self.personal),
+            rate_limits={"five_hour": {"used_percentage": 80.0,
+                                       "resets_at": NOW + 3600}})
+        bridge.record_sample(org, now=NOW, directory=self.dir,
+                             config_dir=self.org, scoped=True)
+        bridge.record_sample(personal, now=NOW + 5, directory=self.dir,
+                             config_dir=self.personal, scoped=True)
+        document = self.read()
+        org_summary = bridge.summarize_sample(
+            document, NOW + 10, bridge.dir_account_key(self.org))
+        personal_summary = bridge.summarize_sample(
+            document, NOW + 10, bridge.dir_account_key(self.personal))
+        self.assertEqual(org_summary["windows"]["five_hour"]["pct"], 42.0)
+        self.assertEqual(personal_summary["windows"]["five_hour"]["pct"],
+                         80.0)
+        self.assertNotIn("seven_day", personal_summary["windows"])
+        self.assertEqual(
+            bridge.summarize_sample(document, NOW + 10)["status"], "empty")
+
+    def test_transcript_elsewhere_is_not_booked_to_the_directory(self):
+        raw = payload(transcript_path=self.transcript(self.personal))
+        self.assertEqual(bridge.record_sample(
+            raw, now=NOW, directory=self.dir, config_dir=self.org,
+            scoped=True), "rejected")
+        self.assertFalse((self.dir / bridge.SAMPLE_NAME).exists())
+        bridge.record_sample(raw, now=NOW, directory=self.dir,
+                             config_dir=self.org)
+        self.assertEqual(set(self.read()["accounts"]), {"single"})
+
+    def test_no_transcript_path_is_no_contradiction(self):
+        document = json.loads(payload())
+        document.pop("transcript_path")
+        raw = json.dumps(document).encode("utf-8")
+        bridge.record_sample(raw, now=NOW, directory=self.dir,
+                             config_dir=self.org, scoped=True)
+        self.assertIn(bridge.dir_account_key(self.org),
+                      self.read()["accounts"])
+
+    def test_main_uses_the_baked_config_dir_over_the_environment(self):
+        raw = payload(transcript_path=self.transcript(self.org))
+        code = bridge.main(
+            ["--state-dir", str(self.dir), "--config-dir", str(self.org),
+             "--account", "org"],
+            stdin=io.BytesIO(raw), stdout=io.BytesIO(),
+            env={"CLAUDE_CONFIG_DIR": str(self.personal)}, now=NOW)
+        self.assertEqual(code, 0)
+        self.assertEqual(set(self.read()["accounts"]),
+                         {bridge.dir_account_key(self.org)})
+
+    def test_main_derives_the_directory_from_the_environment(self):
+        raw = payload(transcript_path=self.transcript(self.personal))
+        bridge.main(["--state-dir", str(self.dir)],
+                    stdin=io.BytesIO(raw), stdout=io.BytesIO(),
+                    env={"CLAUDE_CONFIG_DIR": str(self.personal)}, now=NOW)
+        self.assertEqual(set(self.read()["accounts"]), {
+            "single", bridge.dir_account_key(self.personal)})
 
 
 if __name__ == "__main__":

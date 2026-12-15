@@ -496,7 +496,10 @@ weekly windows Claude Code already hands that command, then runs the status
 line you had before. Each window is arbitrated against the OAuth probe
 (the later reset wins, within one window the higher figure), and while a
 fresh sample covers both windows the probe slows to every 30 minutes, so
-the shared rate-limit bucket is spent less. It asks you to confirm that Claude Code and the
+the shared rate-limit bucket is spent less. Two Claude accounts on one
+computer (two `CLAUDE_CONFIG_DIR`s) can each be installed with
+`--account` and served side by side at `/api/claude-accounts`. The
+single-account install asks you to confirm that Claude Code and the
 tokenserver use the same Claude account; see
 [docs/agent-setup.md](docs/agent-setup.md).
 

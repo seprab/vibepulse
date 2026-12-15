@@ -301,6 +301,40 @@ python3 tools/vibepulse_setup.py statusline status
 | `FIX statusLine bridge: launcher missing` / `interpreter … is gone` | The state directory or the venv was removed | `statusline install --yes-single-account` again |
 
 `doctor` prints the same line, and `smoke.py` mirrors it from `GET /`.
+
+#### Two Claude accounts on one computer
+
+A host that runs two Claude accounts keeps them in two Claude Code config
+directories (the default `~/.claude` and, say, a shell function that runs
+`CLAUDE_CONFIG_DIR=~/.claude-personal claude`). Do **not** use
+`--yes-single-account` there. Install the bridge once per directory,
+naming the account, then declare the same accounts on the service, in the
+order the panel should show them. The first declared account is the one
+`/api/tokens` follows, so put the account the OAuth probe reads
+(`~/.claude`) first:
+
+```sh
+.venv/bin/python tools/vibepulse_setup.py statusline install --account org --config-dir ~/.claude
+.venv/bin/python tools/vibepulse_setup.py statusline install --account personal --config-dir ~/.claude-personal
+.venv/bin/python tools/vibepulse_macos_service.py install --panel-ip <panel IPv4> \
+  --claude-account org:ORG:$HOME/.claude \
+  --claude-account personal:PERSONAL:$HOME/.claude-personal
+```
+
+Each install chains that directory's own previous status line, exactly as
+the single-account flow does. A per-account launcher writes only under its
+directory's sample entry (`dir:<key>`), never under `single`, and a payload
+whose `transcript_path` is outside `<config dir>/projects` is not booked to
+the directory. Later `vibepulse_macos_service.py install --panel-ip ...`
+runs keep the declarations; `--claude-account` replaces them and
+`--clear-claude-accounts` removes them. `statusline status|uninstall
+--config-dir DIR` inspect or restore one directory.
+
+**Verify:** `curl -s http://127.0.0.1:8737/api/claude-accounts` lists both
+accounts. An account shows numbers after its first assistant message in a
+Claude Code session started *after* the install; until then its fields are
+`null`. Agent activity per account comes from that directory's
+`projects/` transcripts, with no hooks.
 The tokenserver arbitrates each window against the probe (the later reset
 wins; within one window the higher figure wins, because usage only
 accumulates, so a stored window is a floor until it resets), judges

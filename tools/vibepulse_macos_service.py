@@ -8,6 +8,7 @@ import ipaddress
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,9 @@ PLIST_NAME = f"{LABEL}.plist"
 PYTHON_PROBE = (
     "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
 BOOTSTRAP_RETRY_DELAYS = (0.25, 0.75)
+CLAUDE_ACCOUNT_FLAG = "--claude-account"
+CLAUDE_ACCOUNT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,15}$")
+CLAUDE_ACCOUNT_LIMIT = 4
 
 
 class ServiceConfigError(ValueError):
@@ -102,6 +106,58 @@ def _network_options(extras, panel_ip):
     for address in selected:
         options.extend(["--allow-panel", address])
     return [*options, *remaining]
+
+
+def _claude_account_spec(value: str) -> str:
+    """Validate one ``id:LABEL:/config/dir`` and return it with the
+    directory made absolute (launchd does not expand ``~``)."""
+    parts = value.split(":", 2) if isinstance(value, str) else []
+    if len(parts) != 3:
+        raise ServiceConfigError(
+            "--claude-account must be ID:LABEL:/path/to/claude/config/dir")
+    account_id, label, directory = parts
+    if not CLAUDE_ACCOUNT_ID.match(account_id):
+        raise ServiceConfigError(
+            "--claude-account id must be 1-16 of a-z, 0-9, '_' or '-'")
+    if (not label or len(label) > 16 or not label.isprintable()
+            or label != label.strip()):
+        raise ServiceConfigError(
+            "--claude-account label must be 1-16 printable characters")
+    path = Path(directory).expanduser()
+    if not directory.strip() or not path.is_absolute():
+        raise ServiceConfigError(
+            "--claude-account config directory must be an absolute path")
+    spec = f"{account_id}:{label}:{os.path.abspath(path)}"
+    if not _clean_text(spec):
+        raise ServiceConfigError("--claude-account contains an invalid value")
+    return spec
+
+
+def _account_options(extras, accounts=None, clear=False):
+    """Keep the service's ``--claude-account`` declarations across a
+    reinstall unless new ones (or ``clear``) are given; new ones replace
+    the whole list, in the order given."""
+    if not accounts and not clear:
+        return list(extras)
+    remaining = []
+    iterator = iter(extras)
+    for item in iterator:
+        key, sep, _value = item.partition("=")
+        if key == CLAUDE_ACCOUNT_FLAG:
+            if not sep:
+                next(iterator, None)
+            continue
+        remaining.append(item)
+    specs = [_claude_account_spec(value) for value in (accounts or ())]
+    if len(specs) > CLAUDE_ACCOUNT_LIMIT:
+        raise ServiceConfigError(
+            f"at most {CLAUDE_ACCOUNT_LIMIT} --claude-account declarations")
+    ids = [spec.split(":", 1)[0] for spec in specs]
+    if len(set(ids)) != len(ids):
+        raise ServiceConfigError("--claude-account ids must be unique")
+    for spec in specs:
+        remaining.extend([CLAUDE_ACCOUNT_FLAG, spec])
+    return remaining
 
 
 def build_plist(repo_root: Path, python: Path, home: Path, *,
@@ -191,12 +247,16 @@ def _bootstrap(domain: str, plist_path: Path, *, run, sleep):
 
 
 def install(*, repo_root: Path, python: Path, plist_path: Path, home: Path,
-            validate_only=False, run=subprocess.run, sleep=time.sleep, panel_ip=None):
+            validate_only=False, run=subprocess.run, sleep=time.sleep, panel_ip=None,
+            claude_accounts=None, clear_claude_accounts=False):
     previous_payload = (_read_owned_plist(plist_path)
                         if plist_path.exists() else None)
     extras, environment = _read_preserved(plist_path)
+    arguments = _account_options(
+        _network_options(extras, panel_ip), claude_accounts,
+        clear_claude_accounts)
     payload = build_plist(
-        repo_root, python, home, extra_arguments=_network_options(extras, panel_ip),
+        repo_root, python, home, extra_arguments=arguments,
         environment=environment)
     if not _python_supported(Path(payload["ProgramArguments"][0]), run=run):
         raise ServiceConfigError("Python 3.11 or newer is required")
@@ -239,6 +299,15 @@ def main(argv=None):
     parser.add_argument("--python", type=Path)
     parser.add_argument("--plist", type=Path)
     parser.add_argument("--panel-ip", help="panel IPv4 (defaults to VIBEPULSE_PANEL_IP)")
+    accounts = parser.add_mutually_exclusive_group()
+    accounts.add_argument(
+        CLAUDE_ACCOUNT_FLAG, action="append", dest="claude_accounts",
+        metavar="ID:LABEL:CONFIG_DIR",
+        help="declare a Claude account (repeat, in display order); replaces "
+             "the installed declarations, which are kept when omitted")
+    accounts.add_argument(
+        "--clear-claude-accounts", action="store_true",
+        help="remove the installed --claude-account declarations")
     args = parser.parse_args(argv)
     home = Path.home()
     python = args.python or args.repo_root / ".venv" / "bin" / "python"
@@ -246,7 +315,9 @@ def main(argv=None):
     try:
         install(repo_root=args.repo_root, python=python,
                 plist_path=plist_path, home=home,
-                validate_only=args.command == "validate", panel_ip=args.panel_ip)
+                validate_only=args.command == "validate", panel_ip=args.panel_ip,
+                claude_accounts=args.claude_accounts,
+                clear_claude_accounts=args.clear_claude_accounts)
     except (OSError, ServiceConfigError) as exc:
         print(f"FIX VibePulse LaunchAgent: {exc}")
         return 1

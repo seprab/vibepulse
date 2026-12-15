@@ -24,6 +24,19 @@ makes the operator assert that Claude Code and the tokenserver use the same
 Claude account on this computer.  The account-binding machinery the spec
 describes for two-account hosts is deliberately not implemented here.
 
+Operator-declared accounts (``statusline install --account ID
+--config-dir DIR``): a host with two Claude accounts keeps them in two
+config directories (``CLAUDE_CONFIG_DIR``), and the operator names the
+account each directory belongs to.  Every sample is therefore also kept
+under ``dir:<config_dir_key>`` -- the directory the launcher baked in, or
+else the one this process runs under -- and the tokenserver maps its
+``--claude-account`` declarations onto those keys.  A payload whose
+``transcript_path`` lies outside ``<config dir>/projects`` contradicts
+the binding and is not recorded under the directory key (an unattributed
+reading is better than one booked to the wrong account).  A launcher
+installed with ``--account`` is scoped: it writes only its directory key,
+never ``single``, so two accounts can never be arbitrated as one pool.
+
 Invariants, in the spirit of ``docs/lessons.md``'s hostile-input entries:
 
 * A window absent from stdin is no observation: the stored window keeps
@@ -77,6 +90,9 @@ SAMPLE_VERSION = 1
 CONFIG_VERSION = 1
 # v1 keys every sample under one account entry (see the module docstring).
 ACCOUNT_KEY = "single"
+# Per Claude config directory: ``dir:`` + ``config_dir_key``.
+DIR_KEY_PREFIX = "dir:"
+TRANSCRIPT_PATH_MAX_CHARS = 4096
 WINDOWS = ("five_hour", "seven_day")
 # How far ahead a window may claim to reset.  Five hours plus slack for the
 # API's clock against the host's; eight days for the weekly window.  A
@@ -113,6 +129,11 @@ def config_dir_key(config_dir: Path) -> str:
     """The per-config-directory key setup and the bridge share."""
     resolved = str(Path(config_dir).expanduser().resolve())
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+
+
+def dir_account_key(config_dir: Path) -> str:
+    """The sample entry one config directory's readings are kept under."""
+    return DIR_KEY_PREFIX + config_dir_key(config_dir)
 
 
 def claude_config_dir(env=None) -> Path:
@@ -179,7 +200,31 @@ def parse_payload(raw: bytes, now: int) -> dict:
             or len(version) > VERSION_MAX_CHARS
             or not version.isprintable()):
         version = None
-    return {"windows": windows, "version": version}
+    transcript = payload.get("transcript_path")
+    if (not isinstance(transcript, str) or not transcript
+            or len(transcript) > TRANSCRIPT_PATH_MAX_CHARS
+            or "\x00" in transcript):
+        transcript = None
+    # The transcript path is used only to check the account binding and
+    # is never stored.
+    return {"windows": windows, "version": version, "transcript": transcript}
+
+
+def transcript_matches_dir(transcript, config_dir) -> bool:
+    """Does the payload's transcript live under ``<config_dir>/projects``?
+
+    No transcript path is no contradiction (older Claude Code builds, a
+    session-start run); a path elsewhere means this process is not the
+    config directory it thinks it is, so its reading is not booked there.
+    """
+    if transcript is None:
+        return True
+    try:
+        projects = (Path(config_dir).expanduser().resolve() / "projects")
+        path = Path(transcript).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return projects in path.parents
 
 
 # --- the merge (pure) ---------------------------------------------------
@@ -324,7 +369,8 @@ def peek_sample(path: Path) -> tuple[str, dict | None]:
     return "ok", document
 
 
-def summarize_sample(document: dict | None, now: int) -> dict:
+def summarize_sample(document: dict | None, now: int,
+                     account_key: str = ACCOUNT_KEY) -> dict:
     """The one account entry, validated and dated, for consumers.
 
     Returns ``{"status": "empty" | "stale" | "fresh", "ageS": int | None,
@@ -337,7 +383,7 @@ def summarize_sample(document: dict | None, now: int) -> dict:
     """
     entry = None
     if isinstance(document, dict) and isinstance(document.get("accounts"), dict):
-        entry = document["accounts"].get(ACCOUNT_KEY)
+        entry = document["accounts"].get(account_key)
     entry = entry if isinstance(entry, dict) else {}
     windows = {}
     for name in WINDOWS:
@@ -464,8 +510,14 @@ class _Lock:
 
 def record_sample(raw: bytes, *, now: int | None = None,
                   directory: Path | None = None,
-                  lock_wait_s: float = LOCK_WAIT_S) -> str:
+                  lock_wait_s: float = LOCK_WAIT_S,
+                  config_dir: Path | None = None,
+                  scoped: bool = False) -> str:
     """Merge one stdin document into the sample file.
+
+    The reading goes under ``single`` unless ``scoped``, and under the
+    ``dir:`` key of ``config_dir`` when one is given and the payload's
+    transcript does not contradict it.
 
     Returns a short outcome word for tests and the doctor: ``written``,
     ``unchanged``, ``rejected``, ``locked`` (another bridge held the lock
@@ -477,6 +529,12 @@ def record_sample(raw: bytes, *, now: int | None = None,
         observed = parse_payload(raw, now)
     except RejectedPayload:
         return "rejected"
+    keys = [] if scoped else [ACCOUNT_KEY]
+    if config_dir is not None and transcript_matches_dir(
+            observed.get("transcript"), config_dir):
+        keys.append(dir_account_key(config_dir))
+    if not keys:
+        return "rejected"
     target = sample_path(directory)
     lock = _Lock(target.with_name(LOCK_NAME), wait_s=lock_wait_s)
     with lock as held:
@@ -485,18 +543,22 @@ def record_sample(raw: bytes, *, now: int | None = None,
         document = load_sample(target)
         if document is None:
             return "unreadable"
-        accounts = document.get("accounts") or {}
-        before = accounts.get(ACCOUNT_KEY)
-        after = merge_entry(before, observed, now)
-        if not any(name in after for name in WINDOWS):
-            after = None
-        if after == before:
+        accounts = dict(document.get("accounts") or {})
+        changed = False
+        for key in keys:
+            before = accounts.get(key)
+            after = merge_entry(before, observed, now)
+            if not any(name in after for name in WINDOWS):
+                after = None
+            if after == before:
+                continue
+            changed = True
+            if after is None:
+                accounts.pop(key, None)
+            else:
+                accounts[key] = after
+        if not changed:
             return "unchanged"
-        accounts = dict(accounts)
-        if after is None:
-            accounts.pop(ACCOUNT_KEY, None)
-        else:
-            accounts[ACCOUNT_KEY] = after
         payload = json.dumps({"v": SAMPLE_VERSION, "accounts": accounts},
                              separators=(",", ":"), sort_keys=True)
         try:
@@ -536,9 +598,13 @@ def parse_argv(argv) -> dict:
     launcher at install time: the directory so the bridge and the record
     it reads never disagree, the previous status line so a record that
     cannot be read (corrupt, mid-rewrite, permissions) still leaves the
-    user their own status line.  Anything else is ignored."""
+    user their own status line.  A per-account install also bakes in
+    ``--config-dir DIR`` (the directory the readings belong to, whatever
+    the environment says) and ``--account ID`` (scoped: no ``single``
+    entry).  Anything else is ignored."""
     argv = list(argv or [])
-    found = {"directory": None, "chained": None}
+    found = {"directory": None, "chained": None, "config_dir": None,
+             "account": None}
     index = 0
     while index + 1 < len(argv):
         flag, value = argv[index], argv[index + 1]
@@ -546,6 +612,10 @@ def parse_argv(argv) -> dict:
             found["directory"] = Path(value)
         elif flag == "--chained" and value and "\n" not in value:
             found["chained"] = value
+        elif flag == "--config-dir" and value and "\n" not in value:
+            found["config_dir"] = Path(value)
+        elif flag == "--account" and value and "\n" not in value:
+            found["account"] = value
         index += 2
     return found
 
@@ -569,11 +639,13 @@ def main(argv=None, *, stdin=None, stdout=None, env=None,
         directory = options["directory"]
     stdin = sys.stdin.buffer if stdin is None else stdin
     raw = read_stdin(stdin)
+    config_dir = options["config_dir"] or claude_config_dir(env)
     try:
-        record_sample(raw, now=now, directory=directory)
+        record_sample(raw, now=now, directory=directory,
+                      config_dir=config_dir,
+                      scoped=options["account"] is not None)
     except Exception:  # noqa: S110 - a bridge bug must not take the status line down
         pass
-    config_dir = claude_config_dir(env)
     command = chained_command(
         config_dir, None if directory is None else config_path(directory))
     if command is None:

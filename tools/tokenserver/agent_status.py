@@ -968,7 +968,9 @@ class AgentStatusService:
                  _wall_time: Callable[[], float] = time.time,
                  _diagnostic: Optional[Callable[[str], None]] = None):
         self.projects_dir = Path(projects_dir)
-        self.codex_sessions = Path(codex_sessions)
+        # None: a Claude-only watcher (one per declared Claude account).
+        self.codex_sessions = (None if codex_sessions is None
+                               else Path(codex_sessions))
         self._now = now
         self._wall_time = _wall_time
         self._store = AgentStatusStore(now=now)
@@ -1075,11 +1077,12 @@ class AgentStatusService:
         return self._discover_paths(root, pattern)[1]
 
     def _sources(self) -> tuple:
-        return (
-            ("claude", self.projects_dir, "**/*.jsonl", classify_claude),
-            ("codex", self.codex_sessions, "**/rollout-*.jsonl",
-             classify_codex),
-        )
+        sources = [("claude", self.projects_dir, "**/*.jsonl",
+                    classify_claude)]
+        if self.codex_sessions is not None:
+            sources.append(("codex", self.codex_sessions,
+                            "**/rollout-*.jsonl", classify_codex))
+        return tuple(sources)
 
     def _path_was_seen(self, path: Path) -> bool:
         return self._seen_overflow or path in self._seen_paths
