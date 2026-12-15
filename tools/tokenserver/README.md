@@ -569,10 +569,60 @@ Rules, shared with the doctor and smoke test:
 - `GET /` shows `claudeStatusline: {status, ageS, claudeCodeVersion,
   bridged, account: "assumed-single"}`; the log line
   `claude-statusline: X -> Y` records status transitions once.
-- Single account only: the install command makes the operator assert that
-  Claude Code and the tokenserver use the same Claude account on this
-  computer. The account-binding machinery the spec describes is not
+- Single account by default: the install command makes the operator
+  assert that Claude Code and the tokenserver use the same Claude account
+  on this computer. Two-account hosts declare their accounts by config
+  directory instead (`--account`, see the per-account section below); the
+  automatic account-binding machinery the spec describes is not
   implemented; `statusline uninstall` restores the previous command.
+
+## Per-account Claude view (`/api/claude-accounts`)
+
+For hosts with more than one Claude account (one Claude Code config
+directory each). Declare them on the service command line, in display
+order:
+
+```sh
+--claude-account org:ORG:/Users/me/.claude \
+--claude-account personal:PERSONAL:/Users/me/.claude-personal
+```
+
+`ID` is 1-16 of `a-z0-9_-` (it names the per-account history file),
+`LABEL` 1-16 printable characters, the path the account's
+`CLAUDE_CONFIG_DIR`. Install the statusLine bridge per directory with
+`vibepulse_setup.py statusline install --account ID --config-dir DIR`
+(see `docs/agent-setup.md`). With no declarations the route answers
+`{"v": 1, "accounts": []}` and everything else behaves as before.
+
+```json
+{"v": 1, "accounts": [
+  {"id": "org", "label": "ORG",
+   "session": {"pct": 12.0, "resetMin": 171, "stale": false, "hourDeltaPct": 4.0},
+   "week": {"pct": 31.0, "resetMin": 5400, "stale": false, "todayDeltaPct": 6.0},
+   "observedAgeS": 42,
+   "agents": {"active_count": 1, "jobs": [{"state": "working",
+     "project": "vibepulse", "activity": "editing", "model": "OPUS 5",
+     "effort": "high", "updated_ms": 1800}]}}
+]}
+```
+
+- Quota: the bridge sample entry `dir:<config_dir_key>` of the account's
+  directory -- never `single`, never another account's entry. A window is
+  shown until its reset with `stale: true` once its last observation is
+  older than 15 minutes (`FRESH_S`); `observedAgeS` is the age of the
+  newest window. Missing or reset windows are `null`, never zero.
+- Deltas: a per-account usage history
+  (`claude-account-<id>-usage-history.json`, fresh observations only, the
+  same 15-minute sampling and cycle rules as `usage-history.json`);
+  `null` until it has a baseline.
+- Agents: one Claude-only transcript watcher per directory's `projects/`
+  (the main watcher is reused for the `--dir` directory), at most 4 jobs
+  in `/api/agent-status` order.
+- Cheap to poll: one background thread re-reads the sample every 5 s; the
+  request only copies cached state and the watcher's in-memory snapshot.
+- The first declared account's entry also replaces `single` as
+  `/api/tokens`' statusLine source, and `GET /` shows
+  `claudeStatusline.account: "declared:<id>"` plus `claudeAccounts`.
 
 ## Local usage history
 

@@ -30,7 +30,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".agents/plugins/plugins/vibepulse/scripts"
 MAX_HOOK_INPUT = 64 * 1024
-HOST_SOURCE_FINGERPRINT = "faed4f299d3b"
+HOST_SOURCE_FINGERPRINT = "5f4d135c15dd"
 
 PERMISSION = {
     "hook_event_name": "PermissionRequest",
@@ -1988,6 +1988,71 @@ class MacosServiceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VIBEPULSE_PANEL_IP": "192.168.1.10"}):
             self.assertEqual(service._network_options(extras, None)[3], "192.168.1.10")
             self.assertEqual(service._network_options(extras, "192.168.1.8")[3], "192.168.1.8")
+
+    def test_claude_accounts_survive_a_reinstall_and_can_be_replaced(self):
+        service = load_macos_service()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plist_path = root / "Library/LaunchAgents/service.plist"
+
+            def install(**options):
+                runner = FakeRunner([result(), result(), result()])
+                with mock.patch.object(
+                        service, "_launchd_domain", return_value="gui/501"), \
+                        mock.patch.dict(os.environ,
+                                        {"VIBEPULSE_PANEL_IP": ""}):
+                    service.install(
+                        repo_root=ROOT, python=Path(sys.executable),
+                        plist_path=plist_path, home=root, run=runner,
+                        **options)
+                return plistlib.loads(
+                    plist_path.read_bytes())["ProgramArguments"][3:]
+
+            declared = ["--claude-account", "org:ORG:/Users/x/.claude",
+                        "--claude-account",
+                        "personal:PERSONAL:/Users/x/.claude-personal"]
+            self.assertEqual(install(
+                panel_ip="192.168.2.50",
+                claude_accounts=["org:ORG:/Users/x/.claude",
+                                 "personal:PERSONAL:/Users/x/.claude-personal"]),
+                ["--bind", "0.0.0.0", "--allow-panel", "192.168.2.50",
+                 *declared])
+            # The documented reinstall: only the panel address is passed.
+            self.assertEqual(install(panel_ip="192.168.2.50"),
+                             ["--bind", "0.0.0.0", "--allow-panel",
+                              "192.168.2.50", *declared])
+            self.assertEqual(install(panel_ip=None), [
+                "--bind", "0.0.0.0", "--allow-panel", "192.168.2.50",
+                *declared])
+            self.assertEqual(
+                install(claude_accounts=["p:P:/p"]),
+                ["--bind", "0.0.0.0", "--allow-panel", "192.168.2.50",
+                 "--claude-account", "p:P:/p"])
+            self.assertEqual(install(clear_claude_accounts=True),
+                             ["--bind", "0.0.0.0", "--allow-panel",
+                              "192.168.2.50"])
+
+    def test_claude_account_options_are_validated(self):
+        service = load_macos_service()
+        extras = ["--claude-account=old:OLD:/o", "--github-repo", "o/r",
+                  "--claude-account", "old2:OLD:/o2"]
+        self.assertEqual(service._account_options(extras), extras)
+        self.assertEqual(service._account_options(extras, ["n:N:/n"]),
+                         ["--github-repo", "o/r", "--claude-account",
+                          "n:N:/n"])
+        self.assertEqual(service._account_options(extras, clear=True),
+                         ["--github-repo", "o/r"])
+        home = str(Path.home())
+        self.assertEqual(
+            service._account_options([], ["p:P:~/.claude-personal"]),
+            ["--claude-account",
+             f"p:P:{os.path.abspath(Path(home) / '.claude-personal')}"])
+        for bad in (["org"], ["Org:O:/x"], ["o:O:relative"], ["o::/x"],
+                    ["a:A:/a", "a:B:/b"],
+                    [f"a{n}:A:/a{n}" for n in range(5)]):
+            with self.subTest(bad=bad), self.assertRaises(
+                    service.ServiceConfigError):
+                service._account_options([], bad)
 
     def test_validate_detects_old_checkout_without_mutating_private_options(self):
         service = load_macos_service()
@@ -4907,6 +4972,108 @@ class StatusLineBridgeSetupTests(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertIn("VARN statusLine bridge: the launcher runs", text)
         self.assertIn("another checkout", text)
+
+    def test_per_account_install_for_two_config_directories(self):
+        # Two Claude accounts, two config directories: each install names
+        # its account, needs no single-account consent, chains its own
+        # previous line, and the launcher books the readings under its
+        # own directory whatever CLAUDE_CONFIG_DIR the session has.
+        self.write_settings({"statusLine": {"type": "command",
+                                            "command": "cat; exit 4"}})
+        personal = Path(self.tmp.name) / "claude-personal"
+        personal.mkdir()
+        (personal / "settings.json").write_text(json.dumps(
+            {"model": "x", "statusLine": {"type": "command",
+                                          "command": "personal-line"}}))
+        code, text = self.run_setup("statusline", "install", "--account",
+                                    "org")
+        self.assertEqual(code, 0, text)
+        self.assertIn("--claude-account org:<LABEL>:", text)
+        code, text = self.run_setup("statusline", "install", "--account",
+                                    "personal", "--config-dir",
+                                    str(personal))
+        self.assertEqual(code, 0, text)
+        bridge = self.setup.statusline_bridge
+        records = json.loads((self.state / "claude-statusline-bridge.json")
+                             .read_text())["dirs"]
+        self.assertEqual(
+            records[bridge.config_dir_key(self.config_dir)]["account"], "org")
+        self.assertEqual(
+            records[bridge.config_dir_key(personal)]["account"], "personal")
+        self.assertEqual(
+            records[bridge.config_dir_key(personal)]["chained_command"],
+            "personal-line")
+        personal_settings = json.loads(
+            (personal / "settings.json").read_text())
+        self.assertEqual(personal_settings["model"], "x")
+        personal_launcher = self.setup._statusline_launcher_path(
+            self.state, personal)
+        self.assertEqual(personal_settings["statusLine"]["command"],
+                         shlex.quote(str(personal_launcher)))
+        launcher_text = self.launcher.read_text()
+        self.assertIn("--account", launcher_text)
+        self.assertIn(f"CONFIGDIR={shlex.quote(str(self.config_dir))}",
+                      launcher_text)
+
+        payload = json.dumps({
+            "version": "2.1.0",
+            "transcript_path": str(self.config_dir / "projects" / "r"
+                                   / "s.jsonl"),
+            "rate_limits": {
+                "five_hour": {"used_percentage": 42, "resets_at":
+                              int(time.time()) + 3600}}}).encode()
+        completed = subprocess.run(
+            ["/bin/sh", "-c", self.read_settings()["statusLine"]["command"]],
+            input=payload, capture_output=True, timeout=30,
+            env={**os.environ, "CLAUDE_CONFIG_DIR": str(personal),
+                 "HOME": self.tmp.name})
+        self.assertEqual(completed.returncode, 4, completed.stderr)
+        self.assertEqual(completed.stdout, payload)
+        document = json.loads(
+            (self.state / bridge.SAMPLE_NAME).read_text())
+        self.assertEqual(set(document["accounts"]),
+                         {bridge.dir_account_key(self.config_dir)})
+
+        code, text = self.run_setup("statusline", "status")
+        self.assertEqual(code, 0, text)
+        self.assertIn("PASS statusLine bridge: fresh sample", text)
+        code, text = self.run_setup("statusline", "status", "--config-dir",
+                                    str(personal))
+        self.assertIn("WAIT statusLine bridge: installed, no sample yet",
+                      text)
+
+        # Uninstall per account: personal's line comes back, org stays.
+        code, text = self.run_setup("statusline", "uninstall",
+                                    "--config-dir", str(personal))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(json.loads((personal / "settings.json").read_text())
+                         ["statusLine"]["command"], "personal-line")
+        self.assertTrue(self.launcher.exists())
+        self.assertEqual(self.read_settings()["statusLine"]["command"],
+                         self.command)
+
+    def test_single_install_moves_to_a_per_account_install_cleanly(self):
+        self.write_settings({"statusLine": {"type": "command",
+                                            "command": "my-status"}})
+        self.run_setup("statusline", "install", "--yes-single-account")
+        code, text = self.run_setup("statusline", "install", "--account",
+                                    "org", "--config-dir",
+                                    str(self.config_dir))
+        self.assertEqual(code, 0, text)
+        record = self.record()
+        self.assertEqual(record["chained_command"], "my-status")
+        self.assertEqual(record["account"], "org")
+        self.assertEqual(self.read_settings()["statusLine"]["command"],
+                         self.command)
+        self.assertIn("CHAINED=my-status", self.launcher.read_text())
+        # And back: a single-account reinstall drops the account binding.
+        self.run_setup("statusline", "install", "--yes-single-account")
+        self.assertNotIn("account", self.record())
+        self.assertNotIn("--account", self.launcher.read_text())
+
+    def test_account_id_is_validated(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.run_setup("statusline", "install", "--account", "Org!")
 
     def test_each_config_directory_keeps_its_own_launcher(self):
         # Codex on #116: two CLAUDE_CONFIG_DIRs sharing the state

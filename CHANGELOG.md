@@ -5,6 +5,15 @@ on the [releases page](https://github.com/niclasvestlund-YT/vibepulse/releases).
 
 ## Unreleased
 
+### Added
+
+- `/api/claude-accounts`: per-account Claude quota (session and week with
+  reset minutes, stale flags and hour/today deltas) and agent activity for
+  hosts with two Claude accounts, declared by config directory with
+  `--claude-account ID:LABEL:DIR`. `statusline install --account ID
+  --config-dir DIR` installs the bridge per account, and the macOS service
+  installer keeps the declarations across reinstalls.
+
 ## v1.5.0 — 2026-10-28
 
 Release notes: [Paper USB edition](docs/releases/2026-10-28-paper-usb.md).

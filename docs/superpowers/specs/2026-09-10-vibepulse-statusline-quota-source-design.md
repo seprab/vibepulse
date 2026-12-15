@@ -14,6 +14,14 @@ per-identity cache/tracker/history) is **not implemented**; a two-account
 host must not install the bridge. Install is macOS-only: Windows is
 refused (open question 4) and Linux is not a supported host. The rest of this document is the design as reviewed.
 
+**Operator-declared accounts (2026-12-15):** a two-account host may now
+install the bridge once per config directory with `statusline install
+--account ID --config-dir DIR` and declare the same directories on the
+service (`--claude-account ID:LABEL:DIR`). The binding is the operator's
+declaration plus a `transcript_path` cross-check, not the fingerprint
+machinery below; samples are keyed `dir:<config_dir_key>` and served per
+account at `/api/claude-accounts` (see `tools/tokenserver/README.md`).
+
 **Scope:** Tokenserver Claude quota sourcing, the setup command's
 `settings.json` edit, and the doctor/smoke/SessionStart classification of
 the new source. Codex, the panel firmware, the relays and the wire
