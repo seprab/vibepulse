@@ -2008,13 +2008,12 @@ class MacosServiceTests(unittest.TestCase):
                 return plistlib.loads(
                     plist_path.read_bytes())["ProgramArguments"][3:]
 
-            declared = ["--claude-account", "org:ORG:/Users/x/.claude",
-                        "--claude-account",
-                        "personal:PERSONAL:/Users/x/.claude-personal"]
+            org = f"org:ORG:{os.path.abspath(root / '.claude')}"
+            personal = ("personal:PERSONAL:"
+                        f"{os.path.abspath(root / '.claude-personal')}")
+            declared = ["--claude-account", org, "--claude-account", personal]
             self.assertEqual(install(
-                panel_ip="192.168.2.50",
-                claude_accounts=["org:ORG:/Users/x/.claude",
-                                 "personal:PERSONAL:/Users/x/.claude-personal"]),
+                panel_ip="192.168.2.50", claude_accounts=[org, personal]),
                 ["--bind", "0.0.0.0", "--allow-panel", "192.168.2.50",
                  *declared])
             # The documented reinstall: only the panel address is passed.
@@ -2024,10 +2023,11 @@ class MacosServiceTests(unittest.TestCase):
             self.assertEqual(install(panel_ip=None), [
                 "--bind", "0.0.0.0", "--allow-panel", "192.168.2.50",
                 *declared])
+            other = f"p:P:{os.path.abspath(root / 'p')}"
             self.assertEqual(
-                install(claude_accounts=["p:P:/p"]),
+                install(claude_accounts=[other]),
                 ["--bind", "0.0.0.0", "--allow-panel", "192.168.2.50",
-                 "--claude-account", "p:P:/p"])
+                 "--claude-account", other])
             self.assertEqual(install(clear_claude_accounts=True),
                              ["--bind", "0.0.0.0", "--allow-panel",
                               "192.168.2.50"])
@@ -2036,10 +2036,10 @@ class MacosServiceTests(unittest.TestCase):
         service = load_macos_service()
         extras = ["--claude-account=old:OLD:/o", "--github-repo", "o/r",
                   "--claude-account", "old2:OLD:/o2"]
+        new = f"n:N:{os.path.abspath(Path(tempfile.gettempdir()) / 'n')}"
         self.assertEqual(service._account_options(extras), extras)
-        self.assertEqual(service._account_options(extras, ["n:N:/n"]),
-                         ["--github-repo", "o/r", "--claude-account",
-                          "n:N:/n"])
+        self.assertEqual(service._account_options(extras, [new]),
+                         ["--github-repo", "o/r", "--claude-account", new])
         self.assertEqual(service._account_options(extras, clear=True),
                          ["--github-repo", "o/r"])
         home = str(Path.home())
@@ -2048,8 +2048,8 @@ class MacosServiceTests(unittest.TestCase):
             ["--claude-account",
              f"p:P:{os.path.abspath(Path(home) / '.claude-personal')}"])
         for bad in (["org"], ["Org:O:/x"], ["o:O:relative"], ["o::/x"],
-                    ["a:A:/a", "a:B:/b"],
-                    [f"a{n}:A:/a{n}" for n in range(5)]):
+                    [new, new.replace("n:N", "n:M")],
+                    [new.replace("n:", f"a{n}:", 1) for n in range(5)]):
             with self.subTest(bad=bad), self.assertRaises(
                     service.ServiceConfigError):
                 service._account_options([], bad)

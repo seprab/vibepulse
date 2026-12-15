@@ -11,6 +11,12 @@ from tools.tokenserver import tokenserver
 NOW = 1_800_000_000
 SESSION_RESET = NOW + 4 * 3600
 WEEK_RESET = NOW + 5 * 86400
+# An absolute directory on every platform (Windows needs a drive).
+BASE = Path(tempfile.gettempdir()).resolve()
+
+
+def spec(account_id, label, name):
+    return f"{account_id}:{label}:{BASE / name}"
 
 
 def raw_payload(config_dir, five=None, week=None):
@@ -31,19 +37,18 @@ def raw_payload(config_dir, five=None, week=None):
 class ParseAccountSpecTests(unittest.TestCase):
     def test_parses_id_label_and_path(self):
         account = claude_accounts.parse_account_spec(
-            "org:ORG:/Users/x/.claude")
+            spec("org", "ORG", ".claude"))
         self.assertEqual(account.id, "org")
         self.assertEqual(account.label, "ORG")
-        self.assertEqual(account.config_dir, Path("/Users/x/.claude"))
-        self.assertEqual(account.projects_dir,
-                         Path("/Users/x/.claude/projects"))
+        self.assertEqual(account.config_dir, BASE / ".claude")
+        self.assertEqual(account.projects_dir, BASE / ".claude" / "projects")
         self.assertEqual(account.sample_key,
-                         bridge.dir_account_key(Path("/Users/x/.claude")))
+                         bridge.dir_account_key(BASE / ".claude"))
 
     def test_path_may_contain_a_colon_and_a_tilde(self):
         self.assertEqual(
-            claude_accounts.parse_account_spec("p:P:/a:b").config_dir,
-            Path("/a:b"))
+            claude_accounts.parse_account_spec(spec("p", "P", "a:b")).config_dir,
+            BASE / "a:b")
         self.assertTrue(claude_accounts.parse_account_spec(
             "p:P:~/.claude-personal").config_dir.is_absolute())
 
@@ -59,18 +64,19 @@ class ParseAccountSpecTests(unittest.TestCase):
         parse = claude_accounts.parse_account_spec
         with self.assertRaises(ValueError):
             claude_accounts.validate_accounts(
-                [parse("a:A:/x"), parse("a:B:/y")])
+                [parse(spec("a", "A", "x")), parse(spec("a", "B", "y"))])
         with self.assertRaises(ValueError):
             claude_accounts.validate_accounts(
-                [parse("a:A:/x"), parse("b:B:/x/")])
+                [parse(spec("a", "A", "x")),
+                 parse(spec("b", "B", "x") + "/")])
         with self.assertRaises(ValueError):
             claude_accounts.validate_accounts(
-                [parse(f"a{n}:A:/x{n}") for n in range(5)])
+                [parse(spec(f"a{n}", "A", f"x{n}")) for n in range(5)])
 
     def test_tokenserver_flag_uses_the_same_parser(self):
         args = tokenserver._build_arg_parser().parse_args(
-            ["--claude-account", "org:ORG:/o",
-             "--claude-account", "personal:PERSONAL:/p"])
+            ["--claude-account", spec("org", "ORG", "o"),
+             "--claude-account", spec("personal", "PERSONAL", "p")])
         self.assertEqual([a.id for a in args.claude_account],
                          ["org", "personal"])
         self.assertEqual(
